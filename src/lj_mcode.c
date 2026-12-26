@@ -72,17 +72,23 @@ void lj_mcode_sync(void *start, void *end)
 #define MCPROT_RX 0
 #define MCPROT_RWX 1
 
-/*
-** NYI: proper fix of the potential race condition. 
-** Currently there's only a dirty hack on lj_mcode_patch.
-*/
+extern void lpp_jit_log_hex(const char *tag, unsigned int a, unsigned int b,
+			    unsigned int c, unsigned int d);
+
+MCode *lj_vita_tramp;
+
 static int mcode_setprot(void *p, size_t sz, int prot)
 {
-  UNUSED(p); UNUSED(sz);
-  if (MCPROT_RX == prot)
-    return sceKernelCloseVMDomain();
-  else
-    return sceKernelOpenVMDomain();
+  static int opened;
+  UNUSED(p); UNUSED(sz); UNUSED(prot);
+  if (!opened) {
+    int res = sceKernelOpenVMDomain();
+    if (res < 0)
+      lpp_jit_log_hex("lost-vmdomain", (unsigned int)res, 0, 0, 0);
+    else
+      opened = 1;
+  }
+  return 0;
 }
 
 static void *mcode_alloc_at(jit_State *J, uintptr_t hint, size_t sz, int prot)
@@ -268,7 +274,7 @@ static void mcode_protect(jit_State *J, int prot)
 #define mcode_validptr(p)	((p) && (uintptr_t)(p) < 0xffff0000)
 #endif
 
-#ifdef LJ_TARGET_JUMPRANGE
+#if defined(LJ_TARGET_JUMPRANGE) && !LJ_TARGET_PSP2
 
 /* Get memory within relative jump distance of our code in 64 bit mode. */
 static void *mcode_alloc(jit_State *J, size_t sz)
@@ -336,15 +342,20 @@ static void mcode_allocarea(jit_State *J)
   MCode *oldarea = J->mcarea;
   size_t sz = (size_t)J->param[JIT_P_sizemcode] << 10;
   sz = (sz + LJ_PAGESIZE-1) & ~(size_t)(LJ_PAGESIZE - 1);
-  J->mcarea = (MCode *)mcode_alloc(J, sz);
+  MCode *p = (MCode *)mcode_alloc(J, sz);
+  J->mcarea = p;
   J->szmcarea = sz;
   J->mcprot = MCPROT_GEN;
-  J->mctop = (MCode *)((char *)J->mcarea + J->szmcarea);
-  J->mcbot = (MCode *)((char *)J->mcarea + sizeof(MCLink));
-  ((MCLink *)J->mcarea)->next = oldarea;
-  ((MCLink *)J->mcarea)->size = sz;
+  J->mctop = (MCode *)((char *)p + sz);
+  ((MCLink *)p)->next = oldarea;
+  ((MCLink *)p)->size = sz;
   J->szallmcarea += sz;
-  J->mcbot = (MCode *)lj_err_register_mcode(J->mcarea, sz, (uint8_t *)J->mcbot);
+  p[2] = 0xe51ff004;  /* ldr pc, [pc, #-4] */
+  p[3] = (MCode)(void *)lj_vm_exit_interp;
+  p += 2;
+  lj_vita_tramp = p;
+  J->mcbot = p + 2;
+  lj_mcode_sync(lj_vita_tramp, J->mcbot);
 }
 
 /* Free all MCode areas. */

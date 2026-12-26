@@ -81,16 +81,17 @@ static MCode *asm_exitstub_gen(ASMState *as, ExitNo group)
 {
   MCode *mxp = as->mcbot;
   int i;
-  if (mxp + 4*4+4*EXITSTUBS_PER_GROUP >= as->mctop)
+  if (mxp + 6*4+4*EXITSTUBS_PER_GROUP >= as->mctop)
     asm_mclimit(as);
-  /* str lr, [sp]; bl ->vm_exit_handler; .long DISPATCH_address, group. */
+  /* str lr, [sp]; add lr, pc, #4; ldr pc, [pc, #-4]; .long handler, DISPATCH_address, group. */
   *mxp++ = ARMI_STR|ARMI_LS_P|ARMI_LS_U|ARMF_D(RID_LR)|ARMF_N(RID_SP);
-  *mxp = ARMI_BL|((((MCode *)(void *)lj_vm_exit_handler-mxp)-2)&0x00ffffffu);
-  mxp++;
+  *mxp++ = ARMI_ADD|ARMI_K12|4|ARMF_D(RID_LR)|ARMF_N(RID_PC);
+  *mxp++ = ARMI_LDR|ARMI_LS_P|ARMF_D(RID_PC)|ARMF_N(RID_PC)|4;
+  *mxp++ = (MCode)(void *)lj_vm_exit_handler;
   *mxp++ = (MCode)i32ptr(J2GG(as->J)->dispatch);  /* DISPATCH address */
   *mxp++ = group*EXITSTUBS_PER_GROUP;
   for (i = 0; i < EXITSTUBS_PER_GROUP; i++)
-    *mxp++ = ARMI_B|((-6-i)&0x00ffffffu);
+    *mxp++ = ARMI_B|((-8-i)&0x00ffffffu);
   lj_mcode_sync(as->mcbot, mxp);
   lj_mcode_commitbot(as->J, mxp);
   as->mcbot = mxp;
@@ -2057,7 +2058,11 @@ static void asm_stack_restore(ASMState *as, SnapShot *snap)
       Reg type;
       lj_assertA(irt_ispri(ir->t) || irt_isaddr(ir->t) || irt_isinteger(ir->t),
 		 "restore of IR type %d", irt_type(ir->t));
-      if (!irt_ispri(ir->t)) {
+      if ((sn & SNAP_KEYINDEX) && irref_isk(ref)) {
+	Reg src = ra_allock(as, ir->i, rset_exclude(RSET_GPREVEN, RID_BASE));
+	emit_lso(as, ARMI_STR, src, RID_BASE, ofs);
+	if (rset_test(as->freeset, src+1)) odd = RID2RSET(src+1);
+      } else if (!irt_ispri(ir->t)) {
 	Reg src = ra_alloc1(as, ref, rset_exclude(RSET_GPREVEN, RID_BASE));
 	emit_lso(as, ARMI_STR, src, RID_BASE, ofs);
 	if (rset_test(as->freeset, src+1)) odd = RID2RSET(src+1);
@@ -2185,6 +2190,8 @@ static RegSet asm_head_side_base(ASMState *as, IRIns *irp, RegSet allow)
 
 /* -- Tail of trace ------------------------------------------------------- */
 
+extern MCode *lj_vita_tramp;
+
 /* Fixup the tail code. */
 static void asm_tail_fixup(ASMState *as, TraceNo lnk)
 {
@@ -2200,7 +2207,7 @@ static void asm_tail_fixup(ASMState *as, TraceNo lnk)
     p[-2] = (ARMI_ADD^k) | ARMF_D(RID_SP) | ARMF_N(RID_SP);
   }
   /* Patch exit branch. */
-  target = lnk ? traceref(as->J, lnk)->mcode : (MCode *)lj_vm_exit_interp;
+  target = lnk ? traceref(as->J, lnk)->mcode : lj_vita_tramp;
   p[-1] = ARMI_B|(((target-p)-1)&0x00ffffffu);
 }
 

@@ -32,6 +32,33 @@
 #include "lj_target.h"
 #include "lj_prng.h"
 
+extern void lpp_jit_log_hex(const char *tag, unsigned int a, unsigned int b,
+			    unsigned int c, unsigned int d);
+extern void lpp_jit_log_stats(const char *tag);
+
+unsigned int lj_vita_exit_hits;
+unsigned int lj_vita_exit_misses;
+unsigned int lj_vita_exit_scan;
+unsigned int lj_vita_trace_count;
+static uint16_t lj_vita_exit_idx[8192];
+static uint8_t lj_vita_exit_way[1024];
+
+static void lj_vita_exit_index(TraceNo traceno, MCode *mcode, MSize szmcode)
+{
+  uintptr_t start, end;
+  uint32_t page;
+  if (!szmcode || traceno == 0 || traceno > 0xffff)
+    return;
+  start = (uintptr_t)mcode;
+  end = start + szmcode - 1;
+  for (page = (uint32_t)(start >> 12); page <= (uint32_t)(end >> 12); page++) {
+    uint32_t slot = page & 0x3ff;
+    uint8_t way = lj_vita_exit_way[slot];
+    lj_vita_exit_idx[slot*8 + way] = (uint16_t)traceno;
+    lj_vita_exit_way[slot] = (uint8_t)((way + 1) & 7);
+  }
+}
+
 /* -- Error handling ------------------------------------------------------ */
 
 /* Synchronous abort with error message. */
@@ -159,6 +186,7 @@ static void trace_save(jit_State *J, GCtrace *T)
   J->cur.traceno = 0;
   J->curfinal = NULL;
   setgcrefp(J->trace[T->traceno], T);
+  lj_vita_trace_count++;
   lj_gc_barriertrace(J2G(J), T->traceno);
   lj_gdbjit_addtrace(J, T);
 #ifdef LUAJIT_USE_PERFTOOLS
@@ -170,6 +198,8 @@ void LJ_FASTCALL lj_trace_free(global_State *g, GCtrace *T)
 {
   jit_State *J = G2J(g);
   if (T->traceno) {
+    if (lj_vita_trace_count)
+      lj_vita_trace_count--;
     lj_gdbjit_deltrace(J, T);
     if (T->traceno < J->freetrace)
       J->freetrace = T->traceno;
@@ -279,8 +309,14 @@ void lj_trace_flushproto(global_State *g, GCproto *pt)
 /* Flush all traces. */
 int lj_trace_flushall(lua_State *L)
 {
-  jit_State *J = L2J(L);
+  jit_State *J;
   ptrdiff_t i;
+  memset(lj_vita_exit_idx, 0, sizeof(lj_vita_exit_idx));
+  memset(lj_vita_exit_way, 0, sizeof(lj_vita_exit_way));
+  lpp_jit_log_hex("lost-flushall", (unsigned int)L2J(L)->freetrace,
+		  (unsigned int)L2J(L)->sizetrace, 0, 0);
+  lpp_jit_log_stats("flushall-cost");
+  J = L2J(L);
   if ((J2G(J)->hookmask & HOOK_GC))
     return 1;
   for (i = (ptrdiff_t)J->sizetrace-1; i > 0; i--) {
@@ -295,6 +331,7 @@ int lj_trace_flushall(lua_State *L)
   }
   J->cur.traceno = 0;
   J->freetrace = 0;
+  lj_vita_trace_count = 0;
   /* Clear penalty cache. */
   memset(J->penalty, 0, sizeof(J->penalty));
   /* Free the whole machine code and invalidate all exit stub groups. */
@@ -539,6 +576,7 @@ static void trace_stop(jit_State *J)
   /* Commit new mcode only after all patching is done. */
   lj_mcode_commit(J, J->cur.mcode);
   J->postproc = LJ_POST_NONE;
+  lj_vita_exit_index(J->cur.traceno, J->cur.mcode, J->cur.szmcode);
   trace_save(J, T);
 
   L = J->L;
@@ -776,10 +814,17 @@ static void trace_hotside(jit_State *J, const BCIns *pc)
       isluafunc(curr_func(J->L)) &&
       snap->count != SNAPCOUNT_DONE &&
       ++snap->count >= J->param[JIT_P_hotexit]) {
-    lj_assertJ(J->state == LJ_TRACE_IDLE, "hot side exit while recording");
-    /* J->parent is non-zero for a side trace. */
-    J->state = LJ_TRACE_START;
-    lj_trace_ins(J, pc);
+    GCtrace *T = traceref(J, J->parent);
+    if (T->root)
+      T = traceref(J, T->root);
+    if (T && T->nchild >= J->param[JIT_P_maxside]) {
+      snap->count = SNAPCOUNT_DONE;
+    } else {
+      lj_assertJ(J->state == LJ_TRACE_IDLE, "hot side exit while recording");
+      /* J->parent is non-zero for a side trace. */
+      J->state = LJ_TRACE_START;
+      lj_trace_ins(J, pc);
+    }
   }
 }
 
@@ -845,10 +890,26 @@ static void trace_exit_regs(lua_State *L, ExitState *ex)
 static TraceNo trace_exit_find(jit_State *J, MCode *pc)
 {
   TraceNo traceno;
+  uint32_t slot = (uint32_t)(uintptr_t)pc >> 12 & 0x3ff;
+  int i;
+  for (i = 0; i < 8; i++) {
+    traceno = lj_vita_exit_idx[slot*8 + i];
+    if (traceno && traceno < J->sizetrace) {
+      GCtrace *T = traceref(J, traceno);
+      if (T && pc >= T->mcode && pc < (MCode *)((char *)T->mcode + T->szmcode)) {
+	lj_vita_exit_hits++;
+	return traceno;
+      }
+    }
+  }
   for (traceno = 1; traceno < J->sizetrace; traceno++) {
     GCtrace *T = traceref(J, traceno);
-    if (T && pc >= T->mcode && pc < (MCode *)((char *)T->mcode + T->szmcode))
+    if (T && pc >= T->mcode && pc < (MCode *)((char *)T->mcode + T->szmcode)) {
+      lj_vita_exit_misses++;
+      lj_vita_exit_scan += traceno;
+      lj_vita_exit_index(traceno, T->mcode, T->szmcode);
       return traceno;
+    }
   }
   lj_assertJ(0, "bad exit pc");
   return 0;
